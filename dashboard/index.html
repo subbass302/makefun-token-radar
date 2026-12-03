@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar: pre-token protocols ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<a class="skip" href="#board">Skip to the board</a>
+<header class="top">
+  <div class="wrap">
+    <h1>Token Launch Radar</h1>
+    <p class="sub" id="metaLine"></p>
+    <div class="stats" id="statCards"></div>
+    <nav class="tabs" id="tabs" aria-label="Views">
+      <button data-view="radar" class="tab active" type="button">Radar</button>
+      <button data-view="live" class="tab" type="button">Already has a token</button>
+      <button data-view="methodology" class="tab" type="button">Methodology</button>
+    </nav>
+  </div>
+</header>
+<main id="board" class="wrap" tabindex="-1">
+  <section id="view-radar">
+    <div class="panel">
+      <div id="topChart"></div>
+      <p class="hint">Bar length uses a square-root scale so mid-ranked protocols stay visible next to the leader; labels show true values. The chart follows the filters below.</p>
+    </div>
+    <div class="panel">
+      <div class="controls">
+        <input id="search" type="search" placeholder="Search name or slug" aria-label="Search protocols">
+        <select id="catFilter" aria-label="Category filter"></select>
+        <select id="chainFilter" aria-label="Chain filter"></select>
+        <select id="tvlFilter" aria-label="Minimum TVL filter">
+          <option value="0">Any TVL</option>
+          <option value="10000000">TVL over $10M</option>
+          <option value="50000000">TVL over $50M</option>
+          <option value="250000000">TVL over $250M</option>
+          <option value="1000000000">TVL over $1B</option>
+        </select>
+        <label class="check"><input id="watchOnly" type="checkbox"> Watchlist only</label>
+        <span class="count" id="rowCount"></span>
+      </div>
+      <div class="tablewrap"><table id="boardTable"></table></div>
+      <p class="hint">Select any row for its value breakdown and farm plan. Click a column header to sort.</p>
+    </div>
+  </section>
+  <section id="view-live" hidden>
+    <div class="panel">
+      <h2>Protocols that already have a token</h2>
+      <p class="hint">These are not ranked. Their market-cap to TVL ratios calibrate the model: a pre-token protocol is valued as if its future token traded like its category peers do today. Shown by market cap.</p>
+      <div class="controls">
+        <input id="liveSearch" type="search" placeholder="Search name or slug" aria-label="Search live-token protocols">
+        <span class="count" id="liveCount"></span>
+      </div>
+      <div class="tablewrap"><table id="liveTable"></table></div>
+    </div>
+  </section>
+  <section id="view-methodology" hidden>
+    <div class="panel" id="methodologyBody"></div>
+  </section>
+</main>
+<footer class="wrap foot"><p id="footLine"></p></footer>
+<dialog class="detail" id="detail" aria-labelledby="detail-title"></dialog>
+<noscript><p style="padding:1rem">This dashboard needs JavaScript to render the radar data.</p></noscript>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
