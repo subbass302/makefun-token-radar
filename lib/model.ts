@@ -6,7 +6,9 @@
 //   1. Calibration. Protocols that already trade a listed token (a CoinGecko id and a market cap) give
 //      the market's own mcap/TVL ratios. Ratios are winsorized to [0.01, 20] so a few outliers cannot
 //      dominate, reduced to a median per category, and each category prior is shrunk toward the global
-//      median with k=4 pseudo-samples, so thin categories borrow strength. Exchange (CEX) and Chain
+//      median with k=4 pseudo-samples, so thin categories borrow strength; categories under 3 peers get
+//      6 further pseudo-samples, because a one-peer median is mostly noise, and every row carries a
+//      confidence label (High / Moderate / Low / Global only) from its peer count. Exchange (CEX) and Chain
 //      tokens are left out of the sample: an exchange token and a chain's native token do not price like
 //      a DeFi protocol's token, and including them would bend every prior.
 //   2. Implied value = TVL x category prior x growth x duration x scale x chains, where growth reads
@@ -44,6 +46,8 @@ export interface Snapshot {
 /** The model's constants, as the dashboard states them. */
 export interface ModelConstants {
   shrinkage_k: number;
+  thin_peer_extra_k: number;
+  thin_peer_threshold: number;
   winsor_lo: number;
   winsor_hi: number;
   growth_floor_pct: number;
@@ -63,6 +67,8 @@ export interface ModelConstants {
 
 export const MODEL: ModelConstants = {
   shrinkage_k: 4,
+  thin_peer_extra_k: 6,
+  thin_peer_threshold: 3,
   winsor_lo: 0.01,
   winsor_hi: 20,
   growth_floor_pct: -60,
@@ -81,7 +87,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 40;
@@ -147,6 +153,8 @@ export interface RadarRow {
   category_prior: number;
   category_median_ratio: number;
   category_samples: number;
+  confidence: string;
+  prior_note: string;
   why: string;
   farm_steps: string[];
 }
@@ -180,6 +188,7 @@ export interface CategoryCalibration {
   n: number;
   median_ratio: number;
   prior: number;
+  confidence: string;
 }
 
 /** Everything the dashboard needs: the board, the live set, the calibration, and the model it runs. */
@@ -300,10 +309,30 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
   for (const [cat, ratios] of byCat) {
     ratios.sort((a, b) => a - b);
     const med = median(ratios);
-    const prior = (ratios.length * med + model.shrinkage_k * globalMedian) / (ratios.length + model.shrinkage_k);
+    // Thin categories borrow harder: below the peer threshold, extra pseudo-samples at the global
+    // median pull the prior further from a one- or two-peer median, which is mostly noise.
+    const k = model.shrinkage_k + (ratios.length < model.thin_peer_threshold ? model.thin_peer_extra_k : 0);
+    const prior = (ratios.length * med + k * globalMedian) / (ratios.length + k);
     priors.set(cat, { prior, median: med, n: ratios.length });
   }
   return { globalMedian, priors, samples: all.length };
+}
+
+/** How much weight a category's own peers carry: the confidence label the dashboard shows. */
+export function confidenceOf(n: number): string {
+  if (n >= 8) return 'High';
+  if (n >= 4) return 'Moderate';
+  if (n >= 1) return 'Low';
+  return 'Global only';
+}
+
+/** The shrinkage arithmetic in one line, so a reader can audit the prior instead of trusting it. */
+export function priorNote(cal: Calibration, prior: CategoryPrior, model: ModelConstants = MODEL): string {
+  const g = cal.globalMedian;
+  if (prior.n === 0) return `No token peers in this category, so the prior is the global median ${g.toFixed(2)}x across ${cal.samples} peers.`;
+  const k = model.shrinkage_k + (prior.n < model.thin_peer_threshold ? model.thin_peer_extra_k : 0);
+  const thin = prior.n < model.thin_peer_threshold ? ` Thin category (under ${model.thin_peer_threshold} peers), so ${model.thin_peer_extra_k} extra pseudo-samples keep the prior conservative.` : '';
+  return `Category median ${prior.median.toFixed(2)}x over ${prior.n} token peer${prior.n === 1 ? '' : 's'}, blended with ${k} pseudo-samples at the global median ${g.toFixed(2)}x: (${prior.n} x ${prior.median.toFixed(2)} + ${k} x ${g.toFixed(2)}) / ${prior.n + k} = ${prior.prior.toFixed(2)}x.${thin}`;
 }
 
 function priorFor(cal: Calibration, category: string | null): CategoryPrior {
@@ -469,13 +498,27 @@ function gasNote(chain: string): string {
   return CHAIN_GAS[chain] ?? '$0.05-$1 per transaction on most networks';
 }
 
-/** How much capital one farm position needs, from the protocol's implied value. */
-function capitalFor(implied: number): { amount: number; label: string } {
-  if (implied >= 1e9) return { amount: 40000, label: '$25,000-$100,000, only as a core position' };
-  if (implied >= 1e8) return { amount: 10000, label: '$5,000-$25,000, a serious farming allocation' };
-  if (implied >= 1e7) return { amount: 2500, label: '$1,000-$5,000, a mid-size allocation' };
-  if (implied >= 1e6) return { amount: 500, label: '$250-$1,000, a starter allocation' };
-  return { amount: 100, label: '$50-$250, test size only' };
+/** Two capital tiers per protocol: a small test position and the serious one the plan sizes to. */
+function capitalFor(implied: number, tvl: number): { amount: number; label: string; small: number; smallLabel: string } {
+  // A position must register against the protocol's own TVL: on a $3B protocol a $250 test deposit is
+  // invisible, on a $6M early find it is a visible share. The small tier scales with TVL, the serious
+  // tier with implied value, and the plan tells the reader to start small and scale only if the
+  // protocol's points or rewards surface confirms the position counts.
+  const smallByTvl = tvl >= 1e9 ? 1000 : tvl >= 1e8 ? 500 : tvl >= 1e7 ? 200 : 50;
+  if (implied >= 1e9) return { amount: 40000, label: '$25,000-$100,000, only as a core position', small: smallByTvl, smallLabel: `$${smallByTvl.toLocaleString('en-US')} test deposit first` };
+  if (implied >= 1e8) return { amount: 10000, label: '$5,000-$25,000, a serious farming allocation', small: smallByTvl, smallLabel: `$${smallByTvl.toLocaleString('en-US')} test deposit first` };
+  if (implied >= 1e7) return { amount: 2500, label: '$1,000-$5,000, a mid-size allocation', small: Math.min(smallByTvl, 500), smallLabel: `$${Math.min(smallByTvl, 500).toLocaleString('en-US')} test deposit first` };
+  if (implied >= 1e6) return { amount: 500, label: '$250-$1,000, a starter allocation', small: 100, smallLabel: '$100 test deposit first' };
+  return { amount: 100, label: '$50-$250, test size only', small: 50, smallLabel: '$50 test deposit first' };
+}
+
+/** The TVL tier in words: how visible a farm position is against this protocol's size. */
+function tvlTier(tvl: number): string {
+  if (tvl >= 1e9) return 'a top-tier protocol by TVL, where only the serious tier registers against the crowd';
+  if (tvl >= 2.5e8) return 'a large protocol, where a mid-size position is a small but countable share';
+  if (tvl >= 5e7) return 'a watchlist-scale protocol, where a starter position is already visible';
+  if (tvl >= 1e7) return 'an early find below the watchlist floor, where even the small tier is a visible share of TVL';
+  return 'a very early protocol, where a test deposit alone puts you among its larger users';
 }
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
@@ -513,11 +556,14 @@ interface FarmCtx {
   primary: string;
   chainList: string;
   tvlStr: string;
+  tvlTier: string;
   capital: number;
   capLabel: string;
+  smallLabel: string;
   impliedStr: string;
   yearsStr: string;
   momentum: string;
+  timing: string;
   hold: number;
 }
 
@@ -618,7 +664,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, implied: numb
   const seed = hashStr(p.slug);
   const chains = p.chains.length > 0 ? p.chains : ['Ethereum'];
   const primary = chains[0]!;
-  const cap = capitalFor(implied);
+  const cap = capitalFor(implied, p.tvl_usd);
   const years = age === null ? null : age / 365.25;
   const yearsStr = years === null ? 'an unknown span' : years >= 1 ? `${years.toFixed(1)} years` : `${Math.max(1, Math.round(years * 12))} months`;
   const chg = p.change_7d ?? 0;
@@ -627,16 +673,30 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, implied: numb
     : chg <= -10
       ? `TVL is down ${fmtPct(p.change_7d)} this week, so farming into weakness means less competition per dollar`
       : `TVL is broadly flat this week (${fmtPct(p.change_7d)}), so steady activity stands out more than size`;
+  // Timing advice follows the protocol's own trajectory, not a template: hot momentum argues for
+  // starting now, a cooling tape for staggering in, a young listing for a longer qualifying window.
+  const timing = chg >= 15
+    ? `Momentum is hot (${fmtPct(p.change_7d)} in 7 days): start this week rather than waiting, because snapshot windows tend to be set while a protocol is visibly growing`
+    : chg <= -15
+      ? `The tape is cooling (${fmtPct(p.change_7d)} in 7 days): stagger entries over two or three weeks instead of one deposit, so you average in while competition thins`
+      : age !== null && age < 180
+        ? `This is a young listing (${yearsStr} tracked): the qualifying window is likely long, so consistency over the full hold matters more than deposit size`
+        : age !== null && age >= 730
+          ? `After ${yearsStr} tokenless, a launch window is overdue rather than early: get positioned promptly and keep activity unbroken`
+          : `Nothing in the current tape forces haste: a steady weekly cadence is the right pace`;
   const x: FarmCtx = {
     name: p.name,
     primary,
     chainList: chains.length > 3 ? `${chains.slice(0, 3).join(', ')} and ${chains.length - 3} more` : chains.join(', '),
     tvlStr: fmtUsd(p.tvl_usd),
+    tvlTier: tvlTier(p.tvl_usd),
     capital: cap.amount,
     capLabel: cap.label,
+    smallLabel: cap.smallLabel,
     impliedStr: fmtUsd(implied),
     yearsStr,
     momentum,
+    timing,
     hold: holdDaysFor(age),
   };
   const pick = <T,>(arr: T[], salt: number): T => arr[(seed + salt * 7) % arr.length]!;
@@ -645,16 +705,16 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, implied: numb
   const coreB = core[(seed + 1) % core.length]!;
   return [
     pick([
-      { text: `Set up a fresh wallet for ${x.name} on ${primary} and fund it with gas (${gasNote(primary)}); keep this wallet dedicated to this protocol so your activity history reads as one genuine user.`, cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-      { text: `Create a dedicated wallet on ${primary} for ${x.name}, bridge or buy a small gas balance (${gasNote(primary)}), and use only this wallet here. Clean, consistent history beats scattered activity.`, cost: 'under $3 of gas to start', time: '5 minutes' },
-      { text: `Start with one wallet on ${primary} (${gasNote(primary)} in gas is enough to begin). ${x.name} is live on ${x.chainList}; ${primary} is the cheapest sensible home base for most users.`, cost: 'a small gas balance', time: '5 minutes' },
+      { text: `Set up a fresh wallet for ${x.name} on ${primary} and fund it with gas (${gasNote(primary)}); keep this wallet dedicated to this protocol so your activity history reads as one genuine user. Open with the small tier (${x.smallLabel}) to confirm deposits, points and withdrawals work before committing the serious tier.`, cost: 'under $3 of gas for the first transaction, plus the small test amount', time: '10 minutes' },
+      { text: `Create a dedicated wallet on ${primary} for ${x.name}, bridge or buy a small gas balance (${gasNote(primary)}), and use only this wallet here. Start at the small tier (${x.smallLabel}); scale to the serious tier (${x.capLabel}) only once the protocol's own rewards surface shows your position counting.`, cost: 'under $3 of gas to start, plus the small test amount', time: '10 minutes' },
+      { text: `Start with one wallet on ${primary} (${gasNote(primary)} in gas is enough to begin). ${x.name} is live on ${x.chainList}; ${primary} is the cheapest sensible home base for most users. ${x.name} is ${x.tvlTier}, so size the first deposit at the small tier (${x.smallLabel}) and treat the serious tier (${x.capLabel}) as the ceiling, not the opener.`, cost: 'a small gas balance plus the test amount', time: '10 minutes' },
     ], 1),
     coreA,
     coreB,
     pick([
-      { text: `Make one qualifying action on ${x.name} each week (a deposit, a swap, a borrow or a vote) and hold the position at least ${x.hold} days so the activity counts in more than one snapshot. ${x.name} has run tokenless for ${x.yearsStr} at ${x.tvlStr} of TVL, and ${x.momentum}.`, cost: 'about $2 of gas a week', time: `10 minutes a week for ${x.hold} days` },
-      { text: `Spread activity over at least ${x.hold} days with two or three short sessions a week on ${x.name}. Programs that have run tokenless for ${x.yearsStr} usually snapshot a window, not a single day, so consistency beats a last-minute burst.`, cost: 'about $2 of gas a week', time: `10 minutes a week for ${x.hold} days` },
-      { text: `Commit to a ${x.hold}-day cadence on ${primary}: brief sessions twice a week. With ${x.tvlStr} of TVL after ${x.yearsStr} without a token, ${x.name} is exactly the profile that snapshots reward for showing up repeatedly.`, cost: 'about $2 of gas a week', time: `10 minutes a week for ${x.hold} days` },
+      { text: `Make one qualifying action on ${x.name} each week (a deposit, a swap, a borrow or a vote) and hold the position at least ${x.hold} days so the activity counts in more than one snapshot. ${x.name} has run tokenless for ${x.yearsStr} at ${x.tvlStr} of TVL, and ${x.momentum}. ${x.timing}.`, cost: 'about $2 of gas a week', time: `10 minutes a week for ${x.hold} days` },
+      { text: `Spread activity over at least ${x.hold} days with two or three short sessions a week on ${x.name}. Programs that have run tokenless for ${x.yearsStr} usually snapshot a window, not a single day, so consistency beats a last-minute burst. ${x.timing}.`, cost: 'about $2 of gas a week', time: `10 minutes a week for ${x.hold} days` },
+      { text: `Commit to a ${x.hold}-day cadence on ${primary}: brief sessions twice a week. With ${x.tvlStr} of TVL after ${x.yearsStr} without a token, ${x.name} is exactly the profile that snapshots reward for showing up repeatedly. ${x.timing}.`, cost: 'about $2 of gas a week', time: `10 minutes a week for ${x.hold} days` },
     ], 4),
     pick([
       { text: `Manage the downside on ${x.name}: use one wallet only (sybil clusters are excluded by every serious program), never grant unlimited token approvals, and re-check contract addresses against its official channels before each deposit.`, cost: 'nothing', time: '5 minutes per check' },
@@ -734,7 +794,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const categories: CategoryCalibration[] = [...catNames]
     .map((category) => {
       const pr = priorFor(cal, category);
-      return { category, n: pr.n, median_ratio: round4(pr.median), prior: round4(pr.prior) };
+      return { category, n: pr.n, median_ratio: round4(pr.median), prior: round4(pr.prior), confidence: confidenceOf(pr.n) };
     })
     .sort((a, b) => b.n - a.n || (a.category < b.category ? -1 : 1));
   const radar: RadarData = {
@@ -782,6 +842,8 @@ export function radarRow(row: BoardRow, snapshot: Snapshot, cal: Calibration, wa
     category_prior: row.model.base_multiple,
     category_median_ratio: row.model.category_median_ratio,
     category_samples: row.model.category_samples,
+    confidence: confidenceOf(row.model.category_samples),
+    prior_note: priorNote(cal, s.prior),
     why: whyLine(p, s, watchlist, cal),
     farm_steps: row.farm_steps,
   };

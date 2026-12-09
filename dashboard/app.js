@@ -11,7 +11,12 @@
 //   that already trade a listed token (CoinGecko id + market cap, CEX and Chain tokens excluded
 //   because they do not price like DeFi protocol tokens), ratios are winsorized to [0.01, 20],
 //   reduced to a per-category median, and shrunk toward the global median with k=4 pseudo-samples
-//   so thin categories borrow strength. A category with no token peers uses the global median.
+//   so thin categories borrow strength; categories under 3 peers get 6 extra pseudo-samples, since
+//   a one-peer median is mostly noise. Each row shows its peer count and a confidence label
+//   (High >=8 peers, Moderate >=4, Low 1-3, Global only 0), and the detail view prints the exact
+//   shrinkage arithmetic plus what the value would be at the unshrunk median and at the global
+//   median alone, so the prior can be audited rather than trusted. A category with no token peers
+//   uses the global median.
 // - growth: 1 + clamp(change_7d, -60, +110)/275, in [0.78, 1.40]. Momentum counts, bounded.
 // - duration: 0.85 + 0.35(1 - exp(-age_days/540)), in [0.85, 1.20]. Years spent tokenless raise
 //   airdrop expectation with saturating returns; unknown age counts as 365 days.
@@ -56,6 +61,10 @@ function fmtUsd(v) {
   return '$' + Math.round(v);
 }
 function fmtPct(v) { return v == null || !isFinite(v) ? 'n/a' : (v >= 0 ? '+' : '') + v.toFixed(1) + '%'; }
+function confBadge(conf) {
+  var cls = conf === 'High' ? 'conf-high' : conf === 'Moderate' ? 'conf-mod' : conf === 'Low' ? 'conf-low' : 'conf-global';
+  return '<span class="badge ' + cls + '">' + esc(conf) + '</span>';
+}
 function pctClass(v) { return v == null ? '' : v >= 0 ? 'pos' : 'neg'; }
 function arrowSvg(dir) {
   var pts = dir > 0 ? '4,1 8,7 0,7' : '4,7 8,1 0,1';
@@ -134,6 +143,8 @@ function renderBoard() {
     headerCell('7d', 'change_7d', true, state.sortKey, state.sortDir) +
     headerCell('Implied value', 'implied_value_usd', true, state.sortKey, state.sortDir) +
     headerCell('Value/TVL', 'ratio', true, state.sortKey, state.sortDir) +
+    headerCell('Peers', 'category_samples', true, state.sortKey, state.sortDir) +
+    headerCell('Conf.', 'confidence', false, state.sortKey, state.sortDir) +
     '</tr></thead>';
   var body = rows.map(function (r) {
     return '<tr data-slug="' + esc(r.slug) + '" tabindex="0">' +
@@ -144,9 +155,11 @@ function renderBoard() {
       '<td class="num">' + fmtUsd(r.tvl_usd) + '</td>' +
       '<td class="num ' + pctClass(r.change_7d) + '">' + fmtPct(r.change_7d) + '</td>' +
       '<td class="num"><strong>' + fmtUsd(r.implied_value_usd) + '</strong></td>' +
-      '<td class="num">' + (r.ratio == null ? 'n/a' : r.ratio.toFixed(2) + 'x') + '</td></tr>';
+      '<td class="num">' + (r.ratio == null ? 'n/a' : r.ratio.toFixed(2) + 'x') + '</td>' +
+      '<td class="num">' + r.category_samples + '</td>' +
+      '<td>' + confBadge(r.confidence) + '</td></tr>';
   }).join('');
-  byId('boardTable').innerHTML = head + '<tbody>' + (body || '<tr><td colspan="8">No protocol matches that filter.</td></tr>') + '</tbody>';
+  byId('boardTable').innerHTML = head + '<tbody>' + (body || '<tr><td colspan="10">No protocol matches that filter.</td></tr>') + '</tbody>';
   byId('rowCount').textContent = rows.length + ' of ' + DATA.rows.length + ' protocols';
   var trs = byId('boardTable').querySelectorAll('tbody tr[data-slug]');
   for (var i = 0; i < trs.length; i++) {
@@ -203,7 +216,7 @@ function renderMethodology() {
   var cal = m.calibration;
   var calRows = cal.categories.map(function (c) {
     return '<tr><td>' + esc(c.category) + '</td><td class="num">' + c.n + '</td><td class="num">' +
-      c.median_ratio.toFixed(2) + 'x</td><td class="num">' + c.prior.toFixed(2) + 'x</td></tr>';
+      c.median_ratio.toFixed(2) + 'x</td><td class="num">' + c.prior.toFixed(2) + 'x</td><td>' + confBadge(c.confidence) + '</td></tr>';
   }).join('');
   var exRows = m.excluded.map(function (r) {
     return '<tr><td>' + esc(r.name) + '</td><td>' + esc(r.category || 'Other') + '</td><td class="num">' +
@@ -214,8 +227,8 @@ function renderMethodology() {
     '<p>The radar ranks protocols that have <strong>no token yet</strong> (no market cap, no CoinGecko id, no symbol in the snapshot) by the value a future token would plausibly carry, estimated from how comparable protocols with tokens trade today. Every figure is computed from the snapshot itself (' + esc(m.as_of) + ', ' + m.protocol_count + ' protocols); no protocol is hardcoded.</p>' +
     '<h3>Value model</h3>' +
     '<div class="formula">implied_value = TVL x category_prior x growth x duration x scale x chains</div>' +
-    '<p><strong>Category prior.</strong> From the ' + cal.samples + ' protocols that already trade a listed token (a CoinGecko id and a market cap; exchange and chain tokens excluded, since they do not price like DeFi protocol tokens), we compute each one\'s market-cap-to-TVL ratio, winsorize ratios to [0.01x, 20x] so a few outliers cannot dominate, and take the median per category. The prior blends the category median toward the global median (' + cal.global_median_ratio.toFixed(2) + 'x) with a shrinkage weight of 4 pseudo-samples, so categories with few token peers borrow strength instead of producing wild estimates. A category with no token peers uses the global median.</p>' +
-    '<table class="breakdown"><thead><tr><th>Category</th><th class="num">Token peers</th><th class="num">Median mcap/TVL</th><th class="num">Prior used</th></tr></thead><tbody>' + calRows + '</tbody></table>' +
+    '<p><strong>Category prior.</strong> From the ' + cal.samples + ' protocols that already trade a listed token (a CoinGecko id and a market cap; exchange and chain tokens excluded, since they do not price like DeFi protocol tokens), we compute each one\'s market-cap-to-TVL ratio, winsorize ratios to [0.01x, 20x] so a few outliers cannot dominate, and take the median per category. The prior blends the category median toward the global median (' + cal.global_median_ratio.toFixed(2) + 'x) with a shrinkage weight of 4 pseudo-samples, so categories with few token peers borrow strength instead of producing wild estimates. Categories with under 3 peers get 6 further pseudo-samples: a one-peer median is mostly noise, so thin categories are held closer to the global median and labeled Low confidence (High: 8+ peers, Moderate: 4-7, Low: 1-3, Global only: none). Every detail view prints the exact blend arithmetic and a sensitivity range (value at the unshrunk median, at the prior used, and at the global median alone), so a reader can see how much of a ranking is evidence and how much is shrinkage. A category with no token peers uses the global median.</p>' +
+    '<table class="breakdown"><thead><tr><th>Category</th><th class="num">Token peers</th><th class="num">Median mcap/TVL</th><th class="num">Prior used</th><th>Confidence</th></tr></thead><tbody>' + calRows + '</tbody></table>' +
     '<h3>Adjustment factors</h3>' +
     '<table class="breakdown"><thead><tr><th>Factor</th><th>Input</th><th>Range</th><th>Rationale</th></tr></thead><tbody>' +
     '<tr><td>Growth</td><td>7-day TVL change</td><td>0.78 - 1.40</td><td>Rising TVL signals fresh demand a token launch would monetize; bounded so one volatile week cannot dominate.</td></tr>' +
@@ -228,7 +241,7 @@ function renderMethodology() {
     '<p>The board is the snapshot\'s watchlist (' + m.watchlist_size + ' protocols at or above the ' + fmtUsd(m.floor_usd) + ' floor, the floor never a ceiling) plus ' + m.early_size + ' early finds: pre-token protocols below the floor that pass the watchlist\'s own eligibility rules. Protocols that already have a token are listed separately and used only for calibration. Wrapped, staked, bridged and versioned products are excluded because their value accrues to an underlying asset or a parent protocol, not to a future token of their own; ' + m.excluded_size + ' pre-token protocols were excluded, the largest shown below.</p>' +
     '<table class="breakdown"><thead><tr><th>Excluded protocol</th><th>Category</th><th class="num">TVL</th><th>Reason</th></tr></thead><tbody>' + exRows + '</tbody></table>' +
     '<h3>Farm plans</h3>' +
-    '<p>Each board row carries a six-step plan generated from a category playbook (DEX, lending, perps, yield, curators, RWA, restaking and others), parameterized with the protocol\'s chains, gas costs, TVL, momentum, age and implied value. Every step states its cost and time, capital is sized to the implied value, and plans assume one genuine wallet: sybil clusters are excluded by every serious points program.</p>' +
+    '<p>Each board row carries a six-step plan generated from a category playbook (DEX, lending, perps, yield, curators, RWA, restaking and others), parameterized with the protocol\'s chains and gas costs, its TVL tier (how visible a position is at its size), its 7-day momentum (hot tapes argue for starting now, cooling tapes for staggering in), its tokenless duration (young listings get longer qualifying windows, long-tokenless protocols prompt positioning), and its implied value. Capital is two-tier: a small test tier sized to the protocol\'s TVL opens the position and verifies deposits and rewards work, and a serious tier sized to implied value is the ceiling, reached only once the protocol\'s own rewards surface confirms the position counts. Every step states its cost and time, and plans assume one genuine wallet: sybil clusters are excluded by every serious points program.</p>' +
     '<h3>Caveats</h3>' +
     '<p>An implied value is a model estimate of what a token <em>would</em> be worth if one launched and traded like today\'s peers. Many pre-token protocols never launch. Market-cap-to-TVL ratios move with market regimes, and any individual airdrop share is a small fraction of implied value. Treat the ranking as a research shortlist, not financial advice.</p>';
 }
@@ -239,32 +252,47 @@ function openDetail(slug) {
   if (!r) return;
   var years = r.age_days == null ? 'n/a' : (r.age_days / 365.25).toFixed(1) + ' yrs';
   var steps = r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('');
+  var globalMed = DATA.calibration.global_median_ratio;
+  var atMedian = r.category_prior > 0 ? r.implied_value_usd * (r.category_median_ratio / r.category_prior) : r.implied_value_usd;
+  var atGlobal = r.category_prior > 0 ? r.implied_value_usd * (globalMed / r.category_prior) : r.implied_value_usd;
   var dlg = byId('detail');
   dlg.innerHTML =
     '<button class="close" id="detailClose" type="button">Close</button>' +
-    '<h2 id="detail-title">#' + r.rank + ' ' + esc(r.name) + (r.watchlist ? ' <span class="badge">Watchlist</span>' : '') + '</h2>' +
+    '<h2 id="detail-title">#' + r.rank + ' ' + esc(r.name) + (r.watchlist ? ' <span class="badge">Watchlist</span>' : '') + ' ' + confBadge(r.confidence) + '</h2>' +
     '<p class="sub">' + esc(r.slug) + ' · ' + esc(r.category || 'Other') + ' · ' + esc(r.chains.join(', ')) + '</p>' +
     '<div class="kv">' +
     '<div><div class="k">Implied value</div><div class="v">' + fmtUsd(r.implied_value_usd) + '</div></div>' +
     '<div><div class="k">TVL</div><div class="v">' + fmtUsd(r.tvl_usd) + '</div></div>' +
     '<div><div class="k">7d change</div><div class="v ' + pctClass(r.change_7d) + '">' + fmtPct(r.change_7d) + '</div></div>' +
     '<div><div class="k">Value / TVL</div><div class="v">' + (r.ratio == null ? 'n/a' : r.ratio.toFixed(2) + 'x') + '</div></div>' +
+    '<div><div class="k">Token peers</div><div class="v">' + r.category_samples + '</div></div>' +
     '<div><div class="k">Listed</div><div class="v">' + esc(r.listed_at || 'n/a') + '</div></div>' +
     '<div><div class="k">Tokenless for</div><div class="v">' + years + '</div></div>' +
     '</div>' +
     '<h3>Why it ranks here</h3><p>' + esc(r.why) + '</p>' +
+    '<div class="detail-grid"><div>' +
     '<h3>Value breakdown</h3>' +
     '<table class="breakdown"><tbody>' +
     '<tr><td>TVL (base)</td><td class="num">' + fmtUsd(r.tvl_usd) + '</td></tr>' +
-    '<tr><td>x Category prior (' + esc(r.category || 'Other') + ': median ' + r.category_median_ratio.toFixed(2) + 'x over ' + r.category_samples + ' token peer' + (r.category_samples === 1 ? '' : 's') + ', shrunk toward the global median)</td><td class="num">' + r.category_prior.toFixed(3) + 'x</td></tr>' +
+    '<tr><td>x Category prior (' + esc(r.category || 'Other') + ')</td><td class="num">' + r.category_prior.toFixed(3) + 'x</td></tr>' +
     '<tr><td>x Growth factor (7d TVL ' + fmtPct(r.change_7d) + ')</td><td class="num">' + r.growth_multiplier.toFixed(3) + '</td></tr>' +
     '<tr><td>x Duration factor (' + years + ' tokenless)</td><td class="num">' + r.maturity_multiplier.toFixed(3) + '</td></tr>' +
     '<tr><td>x Scale factor (TVL size compression)</td><td class="num">' + r.scale_multiplier.toFixed(3) + '</td></tr>' +
     '<tr><td>x Chain factor (' + r.chains.length + ' chains)</td><td class="num">' + r.chain_multiplier.toFixed(3) + '</td></tr>' +
     '<tr><td><strong>= Implied value</strong></td><td class="num"><strong>' + fmtUsd(r.implied_value_usd) + '</strong></td></tr>' +
     '</tbody></table>' +
+    '<p class="prior-note"><strong>Prior audit (' + esc(r.confidence) + ' confidence).</strong> ' + esc(r.prior_note) + '</p>' +
+    '<h3>Sensitivity</h3>' +
+    '<table class="breakdown"><tbody>' +
+    '<tr><td>At the unshrunk category median (' + r.category_median_ratio.toFixed(2) + 'x)</td><td class="num">' + fmtUsd(atMedian) + '</td></tr>' +
+    '<tr><td>At the shrunk prior used (' + r.category_prior.toFixed(2) + 'x)</td><td class="num"><strong>' + fmtUsd(r.implied_value_usd) + '</strong></td></tr>' +
+    '<tr><td>At the global median alone (' + globalMed.toFixed(2) + 'x)</td><td class="num">' + fmtUsd(atGlobal) + '</td></tr>' +
+    '</tbody></table>' +
+    '<p class="hint">The spread between the first and last rows is the uncertainty the peer count leaves: wide spreads mark thin categories, where the ranking leans on shrinkage rather than on the category\'s own evidence.</p>' +
+    '</div><div>' +
     '<h3>Farm plan</h3><ol class="steps">' + steps + '</ol>' +
-    '<p class="hint">A model estimate, not a promise of an airdrop. Farm only with capital you can leave locked, and only where participation is legal in your jurisdiction.</p>';
+    '<p class="hint">Capital is two-tier: open at the small test tier, scale to the serious tier only once the protocol\'s own rewards surface confirms the position counts. A model estimate, not a promise of an airdrop. Farm only with capital you can leave locked, and only where participation is legal in your jurisdiction.</p>' +
+    '</div></div>';
   if (typeof dlg.showModal === 'function') { if (!dlg.open) dlg.showModal(); }
   else dlg.setAttribute('open', '');
   byId('detailClose').addEventListener('click', function () { dlg.close(); });
